@@ -184,6 +184,84 @@ function generateCompetencies(subject) {
     ];
   }
   
+  // OpenCode Skill Development
+  if (['skill', 'opencode', 'skill.md', 'skill development'].some(s => lowerSubject.includes(s))) {
+    return [
+      {
+        id: 'skill_structure',
+        name: 'Skill Structure & Format',
+        weight: 20,
+        levels: [
+          'Basic YAML frontmatter',
+          'Skill.md structure',
+          'Categories and skills',
+          'Advanced metadata',
+          'Complex skill architecture'
+        ]
+      },
+      {
+        id: 'documentation',
+        name: 'Documentation Writing',
+        weight: 25,
+        levels: [
+          'Basic descriptions',
+          'Clear instructions',
+          'Comprehensive guides',
+          'Multi-language docs',
+          'Professional documentation'
+        ]
+      },
+      {
+        id: 'prompt_engineering',
+        name: 'Prompt Engineering',
+        weight: 25,
+        levels: [
+          'Basic prompts',
+          '6-element framework',
+          'Context management',
+          'Advanced patterns',
+          'Expert prompt design'
+        ]
+      },
+      {
+        id: 'best_practices',
+        name: 'Best Practices',
+        weight: 15,
+        levels: [
+          'Basic conventions',
+          'TDD approach',
+          'Error handling',
+          'Verification methods',
+          'Mastery of patterns'
+        ]
+      },
+      {
+        id: 'integration',
+        name: 'Integration & Testing',
+        weight: 10,
+        levels: [
+          'Standalone skills',
+          'Skill combinations',
+          'Workflow integration',
+          'Complex pipelines',
+          'Ecosystem design'
+        ]
+      },
+      {
+        id: 'tool_usage',
+        name: 'OpenCode Tools',
+        weight: 5,
+        levels: [
+          'Basic tools',
+          'Tool combinations',
+          'Advanced techniques',
+          'Custom workflows',
+          'Tool mastery'
+        ]
+      }
+    ];
+  }
+  
   // Generic competencies
   return [
     { id: 'fundamentals', name: 'Fundamentals', weight: 30 },
