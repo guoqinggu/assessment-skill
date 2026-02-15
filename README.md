@@ -27,13 +27,13 @@
 ### Option 1: One-Command Install (Recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yourusername/assessment-skill/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/guoqinggu/assessment-skill/main/install.sh | bash
 ```
 
 ### Option 2: Manual Installation
 
 ```bash
-git clone https://github.com/yourusername/assessment-skill.git
+git clone https://github.com/guoqinggu/assessment-skill.git
 cd assessment-skill
 ./install.sh
 ```

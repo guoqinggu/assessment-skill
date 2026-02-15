@@ -27,13 +27,13 @@
 ### 方法一：一键安装（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yourusername/assessment-skill/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/guoqinggu/assessment-skill/main/install.sh | bash
 ```
 
 ### 方法二：手动安装
 
 ```bash
-git clone https://github.com/yourusername/assessment-skill.git
+git clone https://github.com/guoqinggu/assessment-skill.git
 cd assessment-skill
 ./install.sh
 ```
