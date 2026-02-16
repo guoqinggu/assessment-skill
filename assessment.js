@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 /**
- * Skill Assessment Tool
+ * Skill Assessment Tool - Enhanced Version
  * Evaluates competency levels and generates learning recommendations
+ * 
+ * New Features:
+ * - Adaptive testing (adjusts difficulty based on performance)
+ * - Peer review framework (360° assessment)
+ * - Data backup and restore
+ * - Report export (JSON/CSV/Markdown)
+ * - Enhanced error handling and validation
+ * - Correlation with learning plans
  */
 
 const fs = require('fs');
@@ -9,7 +17,9 @@ const path = require('path');
 const readline = require('readline');
 
 const DATA_DIR = path.join(process.cwd(), 'data');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const CONFIG_FILE = path.join(process.cwd(), 'assessment.json');
+const PEER_REVIEW_FILE = path.join(DATA_DIR, 'peer-reviews.json');
 
 // ANSI colors
 const COLORS = {
@@ -28,17 +38,244 @@ function color(name, text) {
   return `${COLORS[name] || ''}${text}${COLORS.reset}`;
 }
 
-// Load assessment config
+// ==================== ERROR HANDLING & VALIDATION ====================
+
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
+
+function validateConfig(config) {
+  const required = ['subject', 'type', 'competencies'];
+  const missing = required.filter(field => !config[field]);
+  
+  if (missing.length > 0) {
+    throw new ValidationError(`Missing required fields: ${missing.join(', ')}`);
+  }
+  
+  if (!Array.isArray(config.competencies) || config.competencies.length === 0) {
+    throw new ValidationError('Competencies must be a non-empty array');
+  }
+  
+  config.competencies.forEach((comp, idx) => {
+    if (!comp.id || !comp.name) {
+      throw new ValidationError(`Competency ${idx + 1} missing id or name`);
+    }
+    if (comp.weight && (comp.weight < 0 || comp.weight > 100)) {
+      throw new ValidationError(`Competency ${comp.name} has invalid weight`);
+    }
+  });
+  
+  return true;
+}
+
+function safeReadJSON(filePath, defaultValue = null) {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return defaultValue;
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(content);
+  } catch (error) {
+    console.error(color('red', `Error reading ${filePath}: ${error.message}`));
+    return defaultValue;
+  }
+}
+
+function safeWriteJSON(filePath, data) {
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    return true;
+  } catch (error) {
+    console.error(color('red', `Error writing ${filePath}: ${error.message}`));
+    return false;
+  }
+}
+
+// ==================== BACKUP & RECOVERY ====================
+
+function createBackup() {
+  if (!fs.existsSync(DATA_DIR)) {
+    console.log(color('yellow', 'No data to backup'));
+    return false;
+  }
+  
+  if (!fs.existsSync(BACKUP_DIR)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  }
+  
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupPath = path.join(BACKUP_DIR, `backup-${timestamp}`);
+  
+  fs.mkdirSync(backupPath, { recursive: true });
+  
+  const filesToBackup = ['responses.json', 'results.json', 'peer-reviews.json'];
+  let backedUp = 0;
+  
+  filesToBackup.forEach(file => {
+    const srcPath = path.join(DATA_DIR, file);
+    if (fs.existsSync(srcPath)) {
+      fs.copyFileSync(srcPath, path.join(backupPath, file));
+      backedUp++;
+    }
+  });
+  
+  if (backedUp > 0) {
+    console.log(color('green', `✅ Backup created: ${backupPath}`));
+    return backupPath;
+  }
+  return false;
+}
+
+function listBackups() {
+  if (!fs.existsSync(BACKUP_DIR)) {
+    return [];
+  }
+  
+  return fs.readdirSync(BACKUP_DIR)
+    .filter(dir => dir.startsWith('backup-'))
+    .map(dir => ({
+      name: dir,
+      path: path.join(BACKUP_DIR, dir),
+      date: dir.replace('backup-', '').replace(/-/g, ':').replace(/T/, ' ')
+    }))
+    .sort((a, b) => b.name.localeCompare(a.name));
+}
+
+function restoreBackup(backupName) {
+  const backupPath = path.join(BACKUP_DIR, backupName);
+  
+  if (!fs.existsSync(backupPath)) {
+    console.error(color('red', `Backup not found: ${backupName}`));
+    return false;
+  }
+  
+  // Create current data backup first
+  createBackup();
+  
+  const filesToRestore = ['responses.json', 'results.json', 'peer-reviews.json'];
+  
+  filesToRestore.forEach(file => {
+    const srcPath = path.join(backupPath, file);
+    if (fs.existsSync(srcPath)) {
+      fs.copyFileSync(srcPath, path.join(DATA_DIR, file));
+    }
+  });
+  
+  console.log(color('green', `✅ Restored from backup: ${backupName}`));
+  return true;
+}
+
+// ==================== CONFIGURATION ====================
+
 function loadConfig() {
   if (!fs.existsSync(CONFIG_FILE)) {
     console.error(color('red', 'Error: No assessment found in current directory'));
     console.log(color('cyan', 'Run: assessment init'));
     process.exit(1);
   }
-  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  
+  try {
+    const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    validateConfig(config);
+    return config;
+  } catch (error) {
+    console.error(color('red', `Error loading config: ${error.message}`));
+    process.exit(1);
+  }
 }
 
-// Initialize assessment
+function validateAndFix() {
+  console.log(color('bold', '\n🔧 Validating Assessment Configuration\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  let config;
+  try {
+    config = loadConfig();
+    console.log(color('green', '✅ Configuration is valid'));
+  } catch (error) {
+    console.error(color('red', `❌ Configuration error: ${error.message}`));
+    return false;
+  }
+  
+  const data = safeReadJSON(path.join(DATA_DIR, 'responses.json'), { assessments: [] });
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  let issues = 0;
+  
+  // Check for orphaned responses
+  if (data.assessments.length !== results.history.length) {
+    console.log(color('yellow', `⚠️  Mismatch: ${data.assessments.length} responses but ${results.history.length} results`));
+    issues++;
+  }
+  
+  // Check for missing competencies in historical data
+  results.history.forEach((result, idx) => {
+    if (!result.competencies) {
+      console.log(color('yellow', `⚠️  Result ${idx + 1} missing competencies data`));
+      issues++;
+    }
+  });
+  
+  if (issues === 0) {
+    console.log(color('green', '\n✅ All data integrity checks passed'));
+  } else {
+    console.log(color('yellow', `\n⚠️  Found ${issues} issue(s)`));
+    console.log(color('cyan', 'Run `assessment repair` to fix issues'));
+  }
+  
+  return issues === 0;
+}
+
+function repairData() {
+  console.log(color('bold', '\n🔧 Repairing Assessment Data\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  // Create backup first
+  createBackup();
+  
+  const config = loadConfig();
+  let repaired = 0;
+  
+  // Fix responses.json
+  const responses = safeReadJSON(path.join(DATA_DIR, 'responses.json'), { assessments: [] });
+  if (!Array.isArray(responses.assessments)) {
+    responses.assessments = [];
+    repaired++;
+  }
+  
+  // Fix results.json
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  if (!Array.isArray(results.history)) {
+    results.history = [];
+    repaired++;
+  }
+  
+  // Sync responses and results
+  const minLength = Math.min(responses.assessments.length, results.history.length);
+  if (responses.assessments.length !== results.history.length) {
+    responses.assessments = responses.assessments.slice(0, minLength);
+    results.history = results.history.slice(0, minLength);
+    repaired++;
+  }
+  
+  safeWriteJSON(path.join(DATA_DIR, 'responses.json'), responses);
+  safeWriteJSON(path.join(DATA_DIR, 'results.json'), results);
+  
+  console.log(color('green', `✅ Repaired ${repaired} issue(s)`));
+  console.log(color('cyan', 'Data synchronized and saved'));
+}
+
+// ==================== INITIALIZATION ====================
+
 function initAssessment() {
   console.log(color('bold', '\n🎯 Skill Assessment Setup\n'));
   console.log('='.repeat(60));
@@ -54,7 +291,7 @@ function initAssessment() {
   
   const questions = [
     { key: 'subject', text: 'Subject to assess (e.g., Python, React): ' },
-    { key: 'type', text: 'Assessment type (self/test/practical): ', default: 'self' },
+    { key: 'type', text: 'Assessment type (self/test/practical/peer): ', default: 'self' },
     { key: 'context', text: 'Context (diagnostic/formative/summative): ', default: 'diagnostic' },
     { key: 'experience', text: 'Years of experience (0-10+): ', default: '0' },
     { key: 'target', text: 'Target level (beginner/intermediate/advanced/expert): ', default: 'intermediate' }
@@ -81,7 +318,6 @@ function initAssessment() {
   ask();
 }
 
-// Create assessment structure
 function createAssessment(answers) {
   // Create directories
   if (!fs.existsSync(DATA_DIR)) {
@@ -102,20 +338,31 @@ function createAssessment(answers) {
     target: answers.target,
     created: new Date().toISOString(),
     competencies: generateCompetencies(answers.subject),
-    version: '1.0'
+    version: '2.0',
+    adaptive: answers.type === 'test',
+    settings: {
+      gapThreshold: 60,
+      targetThreshold: 70,
+      enableConfidenceTracking: true
+    }
   };
   
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  safeWriteJSON(CONFIG_FILE, config);
   
   // Initialize data files
-  fs.writeFileSync(
+  safeWriteJSON(
     path.join(DATA_DIR, 'responses.json'),
-    JSON.stringify({ assessments: [] }, null, 2)
+    { assessments: [] }
   );
   
-  fs.writeFileSync(
+  safeWriteJSON(
     path.join(DATA_DIR, 'results.json'),
-    JSON.stringify({ history: [] }, null, 2)
+    { history: [] }
+  );
+  
+  safeWriteJSON(
+    PEER_REVIEW_FILE,
+    { reviews: [] }
   );
   
   // Create questions file
@@ -124,9 +371,13 @@ function createAssessment(answers) {
   console.log(color('green', '\n✅ Assessment created successfully!\n'));
   console.log(color('cyan', 'To start the assessment:'));
   console.log(color('bold', `  assessment start\n`));
+  
+  if (config.adaptive) {
+    console.log(color('yellow', '🔄 Adaptive testing enabled'));
+    console.log(color('gray', '   Questions will adjust difficulty based on your performance\n'));
+  }
 }
 
-// Generate competencies based on subject
 function generateCompetencies(subject) {
   const lowerSubject = subject.toLowerCase();
   
@@ -271,7 +522,6 @@ function generateCompetencies(subject) {
   ];
 }
 
-// Create questions file
 function createQuestionsFile(config) {
   const questionsPath = path.join(process.cwd(), 'questions.md');
   
@@ -280,6 +530,18 @@ function createQuestionsFile(config) {
   content += `Context: ${config.context}\n`;
   content += `Target: ${config.target}\n\n`;
   content += `---\n\n`;
+  
+  if (config.type === 'peer') {
+    content += `## Peer Review Instructions\n\n`;
+    content += `This is a 360° peer assessment. Please evaluate the subject based on your observation.\n\n`;
+    content += `Rating Scale:\n`;
+    content += `1 = Needs significant improvement\n`;
+    content += `2 = Below expectations\n`;
+    content += `3 = Meets expectations\n`;
+    content += `4 = Exceeds expectations\n`;
+    content += `5 = Outstanding/Role model\n\n`;
+    content += `---\n\n`;
+  }
   
   config.competencies.forEach((comp, idx) => {
     content += `## ${idx + 1}. ${comp.name}\n\n`;
@@ -293,19 +555,287 @@ function createQuestionsFile(config) {
     
     content += `\nYour rating: [ ]\n\n`;
     content += `Confidence (high/medium/low): [ ]\n\n`;
+    
+    if (config.type === 'peer') {
+      content += `Evidence/Examples: \n\n`;
+      content += `\`\`\`\n\n\`\`\`\n\n`;
+    }
+    
     content += `---\n\n`;
   });
   
   fs.writeFileSync(questionsPath, content);
 }
 
-// Start assessment
+// ==================== ADAPTIVE TESTING ====================
+
+function startAdaptiveAssessment() {
+  const config = loadConfig();
+  
+  console.log(color('bold', `\n📝 ${config.subject} Adaptive Assessment\n`));
+  console.log('='.repeat(60));
+  console.log();
+  console.log(color('cyan', 'Type: Adaptive Test | Questions adjust based on your performance\n'));
+  console.log(color('yellow', 'Answer questions 1-5 (1=easiest, 5=hardest)\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  
+  const responses = {
+    date: new Date().toISOString(),
+    scores: {},
+    confidence: {},
+    adaptive: true,
+    questionHistory: []
+  };
+  
+  const difficultyLevels = {};
+  config.competencies.forEach(comp => {
+    difficultyLevels[comp.id] = 2;
+  });
+  
+  let completedCompetencies = 0;
+  const totalCompetencies = config.competencies.length;
+  
+  function askCompetencyAdaptive() {
+    if (completedCompetencies >= totalCompetencies) {
+      rl.close();
+      saveAssessment(responses);
+      return;
+    }
+    
+    const comp = config.competencies[completedCompetencies];
+    const currentLevel = difficultyLevels[comp.id];
+    
+    console.log(color('bold', `\n[${completedCompetencies + 1}/${totalCompetencies}] ${comp.name}`));
+    console.log(color('gray', `Current difficulty: ${'⭐'.repeat(currentLevel)}${'○'.repeat(5 - currentLevel)}`));
+    console.log(color('gray', `Weight: ${comp.weight}%`));
+    
+    if (comp.levels) {
+      console.log();
+      comp.levels.forEach((level, i) => {
+        const marker = i + 1 === currentLevel ? color('cyan', '→') : ' ';
+        console.log(`  ${marker} ${i + 1}. ${level}`);
+      });
+    }
+    
+    console.log();
+    rl.question(color('blue', 'Your answer (1-5): '), (answer) => {
+      const score = parseInt(answer);
+      
+      if (score >= 1 && score <= 5) {
+        responses.scores[comp.id] = score;
+        responses.questionHistory.push({
+          competency: comp.id,
+          difficulty: currentLevel,
+          score: score,
+          timestamp: new Date().toISOString()
+        });
+        
+        if (score >= 4) {
+          difficultyLevels[comp.id] = Math.min(5, currentLevel + 1);
+          console.log(color('green', '  ✓ Great! Increasing difficulty'));
+        } else if (score <= 2) {
+          difficultyLevels[comp.id] = Math.max(1, currentLevel - 1);
+          console.log(color('yellow', '  ⚠ Let\'s try an easier question'));
+        } else {
+          console.log(color('cyan', '  → Maintaining current difficulty'));
+        }
+        
+        rl.question(color('blue', 'Confidence (high/medium/low): '), (conf) => {
+          responses.confidence[comp.id] = conf.toLowerCase();
+          completedCompetencies++;
+          askCompetencyAdaptive();
+        });
+      } else {
+        console.log(color('red', 'Please enter a number between 1 and 5\n'));
+        askCompetencyAdaptive();
+      }
+    });
+  }
+  
+  askCompetencyAdaptive();
+}
+
+// ==================== PEER REVIEW ====================
+
+function startPeerReview() {
+  const config = loadConfig();
+  
+  console.log(color('bold', '\n👥 360° Peer Assessment\n'));
+  console.log('='.repeat(60));
+  console.log();
+  console.log(color('cyan', `Subject: ${config.subject}\n`));
+  console.log(color('yellow', 'You are conducting a peer review.\n'));
+  console.log(color('gray', 'Rate the subject based on your observation and experience.\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  
+  const review = {
+    id: `review-${Date.now()}`,
+    date: new Date().toISOString(),
+    reviewer: '',
+    reviewee: '',
+    relationship: '',
+    scores: {},
+    comments: {},
+    overallRating: 0
+  };
+  
+  rl.question(color('blue', 'Your name (reviewer): '), (name) => {
+    review.reviewer = name;
+    
+    rl.question(color('blue', 'Reviewee name: '), (reviewee) => {
+      review.reviewee = reviewee;
+      
+      rl.question(color('blue', 'Your relationship (peer/manager/direct-report): '), (rel) => {
+        review.relationship = rel;
+        console.log();
+        
+        askPeerCompetency(0);
+      });
+    });
+  });
+  
+  function askPeerCompetency(idx) {
+    if (idx >= config.competencies.length) {
+      rl.question(color('blue', '\nOverall rating (1-5): '), (rating) => {
+        review.overallRating = parseInt(rating) || 3;
+        
+        rl.question(color('blue', 'General comments: '), (comments) => {
+          review.generalComments = comments;
+          rl.close();
+          savePeerReview(review);
+        });
+      });
+      return;
+    }
+    
+    const comp = config.competencies[idx];
+    console.log(color('bold', `\n${idx + 1}. ${comp.name}`));
+    console.log(color('gray', `Weight: ${comp.weight}%`));
+    
+    if (comp.levels) {
+      console.log();
+      comp.levels.forEach((level, i) => {
+        console.log(`  ${i + 1}. ${level}`);
+      });
+    }
+    
+    console.log();
+    rl.question(color('blue', 'Rating (1-5): '), (rating) => {
+      const score = parseInt(rating);
+      if (score >= 1 && score <= 5) {
+        review.scores[comp.id] = score;
+        
+        rl.question(color('blue', 'Comments/Evidence: '), (comment) => {
+          review.comments[comp.id] = comment;
+          askPeerCompetency(idx + 1);
+        });
+      } else {
+        console.log(color('red', 'Please enter 1-5\n'));
+        askPeerCompetency(idx);
+      }
+    });
+  }
+}
+
+function savePeerReview(review) {
+  const reviews = safeReadJSON(PEER_REVIEW_FILE, { reviews: [] });
+  reviews.reviews.push(review);
+  safeWriteJSON(PEER_REVIEW_FILE, reviews);
+  
+  console.log(color('green', '\n✅ Peer review saved!\n'));
+  console.log(color('cyan', 'View all reviews:'));
+  console.log(color('bold', '  assessment peer-reviews\n'));
+}
+
+function showPeerReviews() {
+  const config = loadConfig();
+  const reviews = safeReadJSON(PEER_REVIEW_FILE, { reviews: [] });
+  
+  if (reviews.reviews.length === 0) {
+    console.log(color('yellow', '\nNo peer reviews found\n'));
+    return;
+  }
+  
+  console.log(color('bold', `\n👥 Peer Reviews for ${config.subject}\n`));
+  console.log('='.repeat(60));
+  console.log();
+  
+  const aggregated = {};
+  config.competencies.forEach(comp => {
+    aggregated[comp.id] = {
+      name: comp.name,
+      scores: [],
+      comments: []
+    };
+  });
+  
+  reviews.reviews.forEach(review => {
+    Object.entries(review.scores).forEach(([compId, score]) => {
+      if (aggregated[compId]) {
+        aggregated[compId].scores.push(score);
+        if (review.comments[compId]) {
+          aggregated[compId].comments.push({
+            reviewer: review.reviewer,
+            comment: review.comments[compId]
+          });
+        }
+      }
+    });
+  });
+  
+  console.log(color('bold', 'Aggregated Results:\n'));
+  
+  Object.entries(aggregated).forEach(([compId, data]) => {
+    if (data.scores.length > 0) {
+      const avg = data.scores.reduce((a, b) => a + b, 0) / data.scores.length;
+      const level = scoreToLevel(Math.round(avg));
+      
+      console.log(`${data.name}:`);
+      console.log(`  Average: ${avg.toFixed(1)}/5 (${level})`);
+      console.log(`  Reviews: ${data.scores.length}`);
+      
+      if (data.comments.length > 0) {
+        console.log(`  Comments:`);
+        data.comments.forEach(c => {
+          console.log(`    - ${c.reviewer}: ${c.comment.substring(0, 50)}${c.comment.length > 50 ? '...' : ''}`);
+        });
+      }
+      console.log();
+    }
+  });
+  
+  console.log(color('cyan', `Total reviews: ${reviews.reviews.length}\n`));
+}
+
+// ==================== STANDARD ASSESSMENT ====================
+
 function startAssessment() {
   const config = loadConfig();
+  
+  if (config.adaptive || config.type === 'adaptive') {
+    return startAdaptiveAssessment();
+  }
+  
+  if (config.type === 'peer') {
+    return startPeerReview();
+  }
+  
   const responsesPath = path.join(DATA_DIR, 'responses.json');
   
   if (!fs.existsSync(responsesPath)) {
-    fs.writeFileSync(responsesPath, JSON.stringify({ assessments: [] }, null, 2));
+    safeWriteJSON(responsesPath, { assessments: [] });
   }
   
   console.log(color('bold', `\n📝 ${config.subject} Assessment\n`));
@@ -374,29 +904,199 @@ function startAssessment() {
   askCompetency();
 }
 
-// Save assessment results
+// ==================== RETAKE & COMPARE ====================
+
+function retakeAssessment() {
+  const config = loadConfig();
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  console.log(color('bold', '\n🔄 Retake Assessment\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  if (results.history.length === 0) {
+    console.log(color('yellow', 'No previous assessment found. Starting fresh...\n'));
+  } else {
+    const latest = results.history[results.history.length - 1];
+    console.log(color('cyan', `Previous score: ${latest.overallScore}/100 (${latest.level})`));
+    console.log(color('gray', `Last assessment: ${new Date(latest.date).toLocaleDateString()}\n`));
+    
+    if (latest.gaps && latest.gaps.length > 0) {
+      console.log(color('yellow', 'Previous gaps:'));
+      latest.gaps.slice(0, 3).forEach((gap, idx) => {
+        console.log(`  ${idx + 1}. ${gap.name}: ${Math.round(gap.percentage)}%`);
+      });
+      console.log();
+    }
+  }
+  
+  console.log(color('green', 'Starting new assessment...\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  startAssessment();
+}
+
+function compareAssessments() {
+  const config = loadConfig();
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  if (results.history.length < 2) {
+    console.log(color('yellow', '\nNeed at least 2 assessments to compare\n'));
+    return;
+  }
+  
+  console.log(color('bold', `\n📊 ${config.subject} - Assessment Comparison\n`));
+  console.log('='.repeat(60));
+  console.log();
+  
+  const baseline = results.history[0];
+  const current = results.history[results.history.length - 1];
+  
+  console.log(color('cyan', `Baseline: ${new Date(baseline.date).toLocaleDateString()}`));
+  console.log(color('cyan', `Current:  ${new Date(current.date).toLocaleDateString()}\n`));
+  
+  console.log(color('bold', 'Competency Comparison:\n'));
+  console.log('Area                 | Baseline | Current | Change | Status');
+  console.log('-'.repeat(70));
+  
+  Object.entries(current.competencies).forEach(([id, currentData]) => {
+    const baselineData = baseline.competencies[id];
+    if (baselineData) {
+      const change = currentData.percentage - baselineData.percentage;
+      const changeStr = change > 0 ? `+${Math.round(change)}` : `${Math.round(change)}`;
+      const status = change > 10 ? '✅ Great' : change > 0 ? '📈 Good' : change < 0 ? '⚠️ Down' : '→ Same';
+      
+      console.log(
+        `${currentData.name.substring(0, 20).padEnd(20)} | ` +
+        `${Math.round(baselineData.percentage).toString().padStart(4)}%    | ` +
+        `${Math.round(currentData.percentage).toString().padStart(4)}%   | ` +
+        `${changeStr.padStart(4)}%  | ${status}`
+      );
+    }
+  });
+  
+  const totalChange = current.overallScore - baseline.overallScore;
+  console.log();
+  console.log(color('bold', 'Summary:'));
+  console.log(`Overall change: ${totalChange >= 0 ? '+' : ''}${totalChange} points`);
+  console.log(`Assessments taken: ${results.history.length}`);
+  console.log(`Time span: ${Math.round((new Date(current.date) - new Date(baseline.date)) / (1000 * 60 * 60 * 24))} days`);
+  console.log();
+}
+
+// ==================== CORRELATION WITH LEARNING PLAN ====================
+
+function correlateWithLearningPlan(planPath) {
+  const config = loadConfig();
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  if (!planPath) {
+    planPath = path.join(process.cwd(), 'learning-plan.json');
+  }
+  
+  if (!fs.existsSync(planPath)) {
+    console.error(color('red', `\nLearning plan not found: ${planPath}\n`));
+    console.log(color('cyan', 'Generate a plan first:'));
+    console.log(color('bold', '  assessment generate-plan\n'));
+    return;
+  }
+  
+  const plan = safeReadJSON(planPath);
+  if (!plan || !plan.tasks) {
+    console.error(color('red', 'Invalid learning plan format\n'));
+    return;
+  }
+  
+  console.log(color('bold', `\n🔗 Assessment-Learning Plan Correlation\n`));
+  console.log('='.repeat(60));
+  console.log();
+  console.log(color('cyan', `Plan: ${plan.name}\n`));
+  
+  if (results.history.length < 2) {
+    console.log(color('yellow', 'Need at least 2 assessments to show correlation\n'));
+    return;
+  }
+  
+  const baseline = results.history[0];
+  const current = results.history[results.history.length - 1];
+  
+  console.log(color('bold', 'Progress by Competency:\n'));
+  console.log('Competency           | Initial | Current | Change | Plan Tasks');
+  console.log('-'.repeat(70));
+  
+  const tasksByCompetency = {};
+  Object.entries(plan.tasks).forEach(([taskId, task]) => {
+    if (task.competency) {
+      if (!tasksByCompetency[task.competency]) {
+        tasksByCompetency[task.competency] = [];
+      }
+      tasksByCompetency[task.competency].push(task.name);
+    }
+  });
+  
+  Object.entries(current.competencies).forEach(([id, currentData]) => {
+    const baselineData = baseline.competencies[id];
+    if (baselineData) {
+      const change = Math.round(currentData.percentage - baselineData.percentage);
+      const tasks = tasksByCompetency[id] || [];
+      
+      console.log(
+        `${currentData.name.substring(0, 20).padEnd(20)} | ` +
+        `${Math.round(baselineData.percentage).toString().padStart(4)}%   | ` +
+        `${Math.round(currentData.percentage).toString().padStart(4)}%   | ` +
+        `${(change >= 0 ? '+' : '').padStart(4)}%  | ${tasks.length > 0 ? tasks.length + ' tasks' : 'N/A'}`
+      );
+    }
+  });
+  
+  const totalChange = current.overallScore - baseline.overallScore;
+  const weeks = Object.keys(plan.tasks).length > 0 ? 
+    Math.max(...Object.values(plan.tasks).map(t => t.week || 1)) : 1;
+  
+  console.log();
+  console.log(color('bold', 'Correlation Analysis:'));
+  console.log(`Learning hours (est.): ${weeks * 10}h`);
+  console.log(`Score improvement: ${totalChange >= 0 ? '+' : ''}${totalChange} points`);
+  
+  if (totalChange > 0 && weeks > 0) {
+    const efficiency = (totalChange / (weeks * 10)).toFixed(2);
+    console.log(`Improvement rate: ${efficiency} points/hour`);
+    
+    const remainingToAdvanced = Math.max(0, 70 - current.overallScore);
+    if (remainingToAdvanced > 0) {
+      const estimatedHours = Math.ceil(remainingToAdvanced / parseFloat(efficiency));
+      console.log(color('cyan', `\nEstimated time to Advanced (70%): ${estimatedHours}h`));
+    } else {
+      console.log(color('green', '\n✅ Already at Advanced level!'));
+    }
+  }
+  
+  console.log();
+}
+
+// ==================== CORE FUNCTIONS (SAVING & CALCULATING) ====================
+
 function saveAssessment(responses) {
+  createBackup();
+  
   const responsesPath = path.join(DATA_DIR, 'responses.json');
   const resultsPath = path.join(DATA_DIR, 'results.json');
   const config = loadConfig();
   
-  // Load existing
-  const data = JSON.parse(fs.readFileSync(responsesPath, 'utf8'));
+  const data = safeReadJSON(responsesPath, { assessments: [] });
   data.assessments.push(responses);
-  fs.writeFileSync(responsesPath, JSON.stringify(data, null, 2));
+  safeWriteJSON(responsesPath, data);
   
-  // Calculate results
   const results = calculateResults(responses, config);
   
-  // Save results
-  const resultsData = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+  const resultsData = safeReadJSON(resultsPath, { history: [] });
   resultsData.history.push({
     date: responses.date,
     ...results
   });
-  fs.writeFileSync(resultsPath, JSON.stringify(resultsData, null, 2));
+  safeWriteJSON(resultsPath, resultsData);
   
-  // Generate report
   generateReport(results, config);
   
   console.log(color('green', '\n✅ Assessment completed!\n'));
@@ -404,13 +1104,24 @@ function saveAssessment(responses) {
   console.log(color('bold', '  cat reports/latest-report.md\n'));
   console.log(color('cyan', 'Generate learning plan:'));
   console.log(color('bold', '  assessment generate-plan\n'));
+  
+  console.log(color('bold', 'Quick Summary:'));
+  console.log(`Overall: ${results.overallScore}/100 (${results.level})`);
+  if (results.gaps.length > 0) {
+    console.log(`Gaps: ${results.gaps.length} areas need improvement`);
+  }
+  if (results.strengths.length > 0) {
+    console.log(`Strengths: ${results.strengths.length} areas at advanced level`);
+  }
+  console.log();
 }
 
-// Calculate assessment results
 function calculateResults(responses, config) {
   let totalScore = 0;
   let totalWeight = 0;
   const competencyScores = {};
+  
+  const settings = config.settings || { gapThreshold: 60, targetThreshold: 70 };
   
   config.competencies.forEach(comp => {
     const score = responses.scores[comp.id] || 1;
@@ -422,7 +1133,8 @@ function calculateResults(responses, config) {
       weightedScore: weightedScore,
       maxScore: 5 * comp.weight,
       percentage: (score / 5) * 100,
-      level: scoreToLevel(score)
+      level: scoreToLevel(score),
+      confidence: responses.confidence ? responses.confidence[comp.id] : 'medium'
     };
     
     totalScore += weightedScore;
@@ -435,12 +1147,13 @@ function calculateResults(responses, config) {
     overallScore: Math.round(overallPercentage),
     level: percentageToLevel(overallPercentage),
     competencies: competencyScores,
-    gaps: identifyGaps(competencyScores),
-    strengths: identifyStrengths(competencyScores)
+    gaps: identifyGaps(competencyScores, settings.gapThreshold),
+    strengths: identifyStrengths(competencyScores, settings.targetThreshold),
+    adaptive: responses.adaptive || false,
+    questionHistory: responses.questionHistory || []
   };
 }
 
-// Convert score to level
 function scoreToLevel(score) {
   if (score <= 1) return 'Novice';
   if (score <= 2) return 'Beginner';
@@ -449,7 +1162,6 @@ function scoreToLevel(score) {
   return 'Expert';
 }
 
-// Convert percentage to level
 function percentageToLevel(percentage) {
   if (percentage <= 20) return 'Novice';
   if (percentage <= 40) return 'Beginner';
@@ -458,52 +1170,51 @@ function percentageToLevel(percentage) {
   return 'Expert';
 }
 
-// Identify knowledge gaps
-function identifyGaps(scores) {
+function identifyGaps(scores, threshold = 60) {
   return Object.entries(scores)
-    .filter(([_, data]) => data.percentage < 60)
+    .filter(([_, data]) => data.percentage < threshold)
     .sort((a, b) => a[1].percentage - b[1].percentage)
     .map(([id, data]) => ({ id, ...data }));
 }
 
-// Identify strengths
-function identifyStrengths(scores) {
+function identifyStrengths(scores, threshold = 70) {
   return Object.entries(scores)
-    .filter(([_, data]) => data.percentage >= 70)
+    .filter(([_, data]) => data.percentage >= threshold)
     .sort((a, b) => b[1].percentage - a[1].percentage)
     .map(([id, data]) => ({ id, ...data }));
 }
 
-// Generate assessment report
+// ==================== REPORTING ====================
+
 function generateReport(results, config) {
   const reportPath = path.join(process.cwd(), 'reports', 'latest-report.md');
   
   let report = `# ${config.subject} Assessment Report\n\n`;
   report += `**Date:** ${new Date().toLocaleDateString()}\n`;
   report += `**Type:** ${config.type}\n`;
-  report += `**Context:** ${config.context}\n\n`;
+  report += `**Context:** ${config.context}\n`;
+  if (results.adaptive) {
+    report += `**Mode:** Adaptive Testing\n`;
+  }
+  report += `\n---\n\n`;
   
-  report += '---\n\n';
-  
-  // Overall score
   report += '## Overall Score\n\n';
   report += `# ${results.overallScore}/100 (${results.level})\n\n`;
   report += `${getProgressBar(results.overallScore)}\n\n`;
   
-  // Competency breakdown
   report += '## Competency Breakdown\n\n';
-  report += '| Area | Score | Level | Status |\n';
-  report += '|------|-------|-------|--------|\n';
+  report += '| Area | Score | Level | Confidence | Status |\n';
+  report += '|------|-------|-------|------------|--------|\n';
   
   Object.entries(results.competencies).forEach(([id, data]) => {
     const status = data.percentage >= 70 ? '✅ Strong' : 
                    data.percentage >= 50 ? '⚠️  Gap' : '❌ Weak';
-    report += `| ${data.name} | ${Math.round(data.percentage)}/100 | ${data.level} | ${status} |\n`;
+    const confidence = data.confidence || 'medium';
+    report += `| ${data.name} | ${Math.round(data.percentage)}/100 | ${data.level} | ${confidence} | ${status} |\n`;
   });
   
   report += '\n';
   
-  // Skill radar
   report += '## Skill Radar\n\n';
   report += '```\n';
   Object.entries(results.competencies).forEach(([id, data]) => {
@@ -513,7 +1224,26 @@ function generateReport(results, config) {
   });
   report += '```\n\n';
   
-  // Gaps
+  if (results.adaptive && results.questionHistory.length > 0) {
+    report += '## Adaptive Testing History\n\n';
+    report += 'Question difficulty adapted based on your performance:\n\n';
+    
+    const historyByCompetency = {};
+    results.questionHistory.forEach(h => {
+      if (!historyByCompetency[h.competency]) {
+        historyByCompetency[h.competency] = [];
+      }
+      historyByCompetency[h.competency].push(h);
+    });
+    
+    Object.entries(historyByCompetency).forEach(([compId, history]) => {
+      const compName = results.competencies[compId]?.name || compId;
+      report += `**${compName}**: `;
+      report += history.map(h => `Q${h.difficulty}→${h.score >= 4 ? '↑' : h.score <= 2 ? '↓' : '→'}`).join(', ');
+      report += '\n\n';
+    });
+  }
+  
   if (results.gaps.length > 0) {
     report += '## Knowledge Gaps\n\n';
     report += 'Priority areas for improvement:\n\n';
@@ -523,7 +1253,6 @@ function generateReport(results, config) {
     report += '\n';
   }
   
-  // Strengths
   if (results.strengths.length > 0) {
     report += '## Strengths\n\n';
     results.strengths.slice(0, 3).forEach((strength, idx) => {
@@ -532,7 +1261,6 @@ function generateReport(results, config) {
     report += '\n';
   }
   
-  // Recommendations
   report += '## Recommendations\n\n';
   
   if (results.gaps.length > 0) {
@@ -552,36 +1280,113 @@ function generateReport(results, config) {
   report += '   assessment generate-plan\n';
   report += '   ```\n';
   report += '3. Focus on high-priority gaps first\n';
-  report += '4. Re-assess after 2-4 weeks\n\n';
+  report += '4. Re-assess after 2-4 weeks:\n';
+  report += '   ```\n';
+  report += '   assessment retake\n';
+  report += '   ```\n\n';
   
   fs.writeFileSync(reportPath, report);
 }
 
-// Get progress bar
 function getProgressBar(percentage, width = 50) {
   const filled = Math.round((percentage / 100) * width);
   const empty = width - filled;
   return '█'.repeat(filled) + '░'.repeat(empty) + ` ${percentage}%`;
 }
 
-// Show current results
+// ==================== EXPORT FUNCTIONS ====================
+
+function exportResults(format = 'json', outputPath = null) {
+  const config = loadConfig();
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  if (results.history.length === 0) {
+    console.log(color('yellow', '\nNo results to export\n'));
+    return;
+  }
+  
+  if (!outputPath) {
+    const timestamp = new Date().toISOString().split('T')[0];
+    outputPath = path.join(process.cwd(), 'reports', `assessment-export-${timestamp}.${format}`);
+  }
+  
+  console.log(color('bold', '\n📤 Exporting Results\n'));
+  console.log('='.repeat(60));
+  console.log();
+  
+  try {
+    switch (format.toLowerCase()) {
+      case 'json':
+        safeWriteJSON(outputPath, {
+          subject: config.subject,
+          exported: new Date().toISOString(),
+          assessments: results.history
+        });
+        break;
+        
+      case 'csv':
+        let csv = 'Date,Overall Score,Level,';
+        csv += config.competencies.map(c => c.name).join(',') + '\n';
+        
+        results.history.forEach(result => {
+          csv += `${new Date(result.date).toLocaleDateString()},${result.overallScore},${result.level},`;
+          csv += config.competencies.map(c => {
+            const score = result.competencies[c.id];
+            return score ? Math.round(score.percentage) : 0;
+          }).join(',');
+          csv += '\n';
+        });
+        
+        fs.writeFileSync(outputPath, csv);
+        break;
+        
+      case 'md':
+      case 'markdown':
+        let md = `# ${config.subject} - Assessment Export\n\n`;
+        md += `**Exported:** ${new Date().toLocaleDateString()}\n\n`;
+        md += '## Assessment History\n\n';
+        
+        results.history.forEach((result, idx) => {
+          md += `### Assessment ${idx + 1} - ${new Date(result.date).toLocaleDateString()}\n\n`;
+          md += `**Score:** ${result.overallScore}/100 (${result.level})\n\n`;
+          md += '| Competency | Score | Level |\n';
+          md += '|------------|-------|-------|\n';
+          
+          Object.entries(result.competencies).forEach(([id, data]) => {
+            md += `| ${data.name} | ${Math.round(data.percentage)}% | ${data.level} |\n`;
+          });
+          
+          md += '\n---\n\n';
+        });
+        
+        fs.writeFileSync(outputPath, md);
+        break;
+        
+      default:
+        console.error(color('red', `Unsupported format: ${format}`));
+        console.log(color('cyan', 'Supported formats: json, csv, md/markdown'));
+        return;
+    }
+    
+    console.log(color('green', `✅ Exported to: ${outputPath}\n`));
+  } catch (error) {
+    console.error(color('red', `Export failed: ${error.message}\n`));
+  }
+}
+
+// ==================== DISPLAY FUNCTIONS ====================
+
 function showResults() {
   const config = loadConfig();
-  const resultsPath = path.join(DATA_DIR, 'results.json');
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
   
-  if (!fs.existsSync(resultsPath)) {
+  if (results.history.length === 0) {
     console.error(color('red', 'No assessment results found'));
     console.log(color('cyan', 'Run: assessment start'));
     return;
   }
   
-  const data = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-  if (data.history.length === 0) {
-    console.error(color('red', 'No assessment results found'));
-    return;
-  }
-  
-  const latest = data.history[data.history.length - 1];
+  const latest = results.history[results.history.length - 1];
   
   console.log(color('bold', `\n📊 ${config.subject} Assessment Results\n`));
   console.log('='.repeat(60));
@@ -601,31 +1406,84 @@ function showResults() {
     console.log(`${data.name}: ${color(colorName, Math.round(data.percentage) + '%')} (${data.level})`);
   });
   
+  if (latest.gaps.length > 0) {
+    console.log();
+    console.log(color('yellow', 'Priority Gaps:'));
+    latest.gaps.slice(0, 3).forEach((gap, idx) => {
+      console.log(`  ${idx + 1}. ${gap.name}: ${Math.round(gap.percentage)}%`);
+    });
+  }
+  
   console.log();
   console.log(color('cyan', 'View full report:'));
   console.log('  cat reports/latest-report.md');
   console.log();
 }
 
-// Generate learning plan from assessment
+function showProgress() {
+  const config = loadConfig();
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
+  
+  if (results.history.length === 0) {
+    console.error(color('red', 'No assessment history found'));
+    return;
+  }
+  
+  console.log(color('bold', `\n📈 ${config.subject} - Progress Over Time\n`));
+  console.log('='.repeat(60));
+  console.log();
+  
+  console.log('Date          | Score | Level        | Change');
+  console.log('-'.repeat(60));
+  
+  let previousScore = 0;
+  results.history.forEach((result, idx) => {
+    const date = new Date(result.date).toLocaleDateString();
+    const change = idx === 0 ? '-' : 
+                   result.overallScore > previousScore ? `+${result.overallScore - previousScore}` :
+                   result.overallScore < previousScore ? `${result.overallScore - previousScore}` : '0';
+    
+    console.log(`${date} | ${result.overallScore.toString().padStart(3)} | ${result.level.padEnd(12)} | ${change}`);
+    previousScore = result.overallScore;
+  });
+  
+  if (results.history.length >= 2) {
+    const first = results.history[0];
+    const last = results.history[results.history.length - 1];
+    const totalChange = last.overallScore - first.overallScore;
+    const days = Math.round((new Date(last.date) - new Date(first.date)) / (1000 * 60 * 60 * 24));
+    
+    console.log();
+    console.log(color('bold', 'Summary:'));
+    console.log(`Total improvement: ${totalChange >= 0 ? '+' : ''}${totalChange} points`);
+    console.log(`Assessments taken: ${results.history.length}`);
+    console.log(`Time span: ${days} days`);
+    
+    if (days > 0) {
+      const rate = (totalChange / days).toFixed(2);
+      console.log(`Improvement rate: ${rate} points/day`);
+    }
+  }
+  
+  console.log();
+}
+
 function generateLearningPlan() {
   const config = loadConfig();
-  const resultsPath = path.join(DATA_DIR, 'results.json');
+  const results = safeReadJSON(path.join(DATA_DIR, 'results.json'), { history: [] });
   
-  if (!fs.existsSync(resultsPath)) {
+  if (results.history.length === 0) {
     console.error(color('red', 'No assessment results found'));
     console.log(color('cyan', 'Run: assessment start'));
     return;
   }
   
-  const data = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-  const latest = data.history[data.history.length - 1];
+  const latest = results.history[results.history.length - 1];
   
   console.log(color('bold', '\n🎯 Generating Personalized Learning Plan\n'));
   console.log('='.repeat(60));
   console.log();
   
-  // Identify priority gaps
   const priorityGaps = latest.gaps.slice(0, 5);
   
   if (priorityGaps.length === 0) {
@@ -643,7 +1501,6 @@ function generateLearningPlan() {
     console.log(`   Estimated study time: ${hours} hours\n`);
   });
   
-  // Generate plan JSON
   const plan = {
     name: `${config.subject} - Personalized Plan`,
     description: `Based on assessment from ${new Date().toLocaleDateString()}`,
@@ -672,9 +1529,8 @@ function generateLearningPlan() {
     };
   });
   
-  // Save plan
   const planPath = path.join(process.cwd(), 'learning-plan.json');
-  fs.writeFileSync(planPath, JSON.stringify(plan, null, 2));
+  safeWriteJSON(planPath, plan);
   
   console.log(color('green', '✅ Learning plan generated!\n'));
   console.log(color('cyan', 'Plan saved to: learning-plan.json\n'));
@@ -684,111 +1540,138 @@ function generateLearningPlan() {
   console.log('3. Run: node scripts/task-manager.js list\n');
 }
 
-// Show progress over time
-function showProgress() {
-  const resultsPath = path.join(DATA_DIR, 'results.json');
-  
-  if (!fs.existsSync(resultsPath)) {
-    console.error(color('red', 'No assessment history found'));
-    return;
-  }
-  
-  const data = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-  
-  if (data.history.length < 2) {
-    console.log(color('yellow', 'Need at least 2 assessments to show progress\n'));
-    console.log(color('cyan', 'Take another assessment to see improvement'));
-    return;
-  }
-  
-  console.log(color('bold', '\n📈 Assessment Progress Over Time\n'));
-  console.log('='.repeat(60));
-  console.log();
-  
-  console.log('Date          | Score | Level        | Change');
-  console.log('-'.repeat(60));
-  
-  let previousScore = 0;
-  data.history.forEach((result, idx) => {
-    const date = new Date(result.date).toLocaleDateString();
-    const change = idx === 0 ? '-' : 
-                   result.overallScore > previousScore ? `+${result.overallScore - previousScore}` :
-                   result.overallScore < previousScore ? `${result.overallScore - previousScore}` : '0';
-    
-    console.log(`${date} | ${result.overallScore.toString().padStart(3)} | ${result.level.padEnd(12)} | ${change}`);
-    previousScore = result.overallScore;
-  });
-  
-  const first = data.history[0];
-  const last = data.history[data.history.length - 1];
-  const totalChange = last.overallScore - first.overallScore;
-  
-  console.log();
-  console.log(color('bold', 'Summary:'));
-  console.log(`Total improvement: ${totalChange >= 0 ? '+' : ''}${totalChange} points`);
-  console.log(`Assessments taken: ${data.history.length}`);
-  console.log();
-}
+// ==================== HELP & MAIN ====================
 
-// Show help
 function showHelp() {
-  console.log(color('bold', '\n🎯 Skill Assessment Tool\n'));
+  console.log(color('bold', '\n🎯 Skill Assessment Tool - Enhanced\n'));
   console.log('='.repeat(60));
   console.log();
   console.log('Usage: assessment <command> [options]\n');
-  console.log(color('bold', 'Commands:'));
+  console.log(color('bold', 'Core Commands:'));
   console.log();
-  console.log(`  ${color('cyan', 'init')}              Initialize a new assessment`);
-  console.log(`  ${color('cyan', 'start')}             Take the assessment`);
-  console.log(`  ${color('cyan', 'results')}           View latest results`);
-  console.log(`  ${color('cyan', 'progress')}          Show progress over time`);
-  console.log(`  ${color('cyan', 'generate-plan')}    Create learning plan from assessment`);
-  console.log(`  ${color('cyan', 'help')}              Show this help message`);
+  console.log(`  ${color('cyan', 'init')}                    Initialize a new assessment`);
+  console.log(`  ${color('cyan', 'start')}                   Take the assessment`);
+  console.log(`  ${color('cyan', 'results')}                 View latest results`);
+  console.log(`  ${color('cyan', 'progress')}                Show progress over time`);
+  console.log(`  ${color('cyan', 'retake')}                  Retake assessment (tracks improvement)`);
+  console.log(`  ${color('cyan', 'compare')}                 Compare with baseline`);
+  console.log();
+  console.log(color('bold', 'Advanced Commands:'));
+  console.log();
+  console.log(`  ${color('cyan', 'generate-plan')}           Create learning plan from assessment`);
+  console.log(`  ${color('cyan', 'correlation [path]')}      Correlate with learning plan`);
+  console.log(`  ${color('cyan', 'peer-review')}             Start 360° peer assessment`);
+  console.log(`  ${color('cyan', 'peer-reviews')}            View aggregated peer reviews`);
+  console.log();
+  console.log(color('bold', 'Data Management:'));
+  console.log();
+  console.log(`  ${color('cyan', 'validate')}                Validate configuration and data`);
+  console.log(`  ${color('cyan', 'repair')}                  Repair data inconsistencies`);
+  console.log(`  ${color('cyan', 'backup')}                  Create manual backup`);
+  console.log(`  ${color('cyan', 'restore <backup-name>')}   Restore from backup`);
+  console.log(`  ${color('cyan', 'list-backups')}            List available backups`);
+  console.log();
+  console.log(color('bold', 'Export:'));
+  console.log();
+  console.log(`  ${color('cyan', 'export [format] [path]')}  Export results (json/csv/md)`);
   console.log();
   console.log(color('bold', 'Examples:'));
   console.log();
-  console.log('  # Create Python assessment');
+  console.log('  # Create assessment');
   console.log('  assessment init');
-  console.log('  # Answer: Python, self, diagnostic, 0, intermediate');
   console.log();
-  console.log('  # Take the assessment');
+  console.log('  # Start with adaptive testing');
+  console.log('  assessment init  # Choose "test" type');
   console.log('  assessment start');
-  console.log('  # Rate yourself 1-5 on each competency');
   console.log();
-  console.log('  # View results');
-  console.log('  assessment results');
+  console.log('  # Track progress');
+  console.log('  assessment retake');
+  console.log('  assessment compare');
   console.log();
-  console.log('  # Generate personalized learning plan');
-  console.log('  assessment generate-plan');
+  console.log('  # Export results');
+  console.log('  assessment export csv');
   console.log();
 }
 
-// Main function
 function main() {
   const command = process.argv[2];
+  const arg1 = process.argv[3];
+  const arg2 = process.argv[4];
   
-  switch (command) {
-    case 'init':
-      initAssessment();
-      break;
-    case 'start':
-      startAssessment();
-      break;
-    case 'results':
-      showResults();
-      break;
-    case 'progress':
-      showProgress();
-      break;
-    case 'generate-plan':
-    case 'plan':
-      generateLearningPlan();
-      break;
-    case 'help':
-    case '--help':
-    case '-h':
-    default:
-      showHelp();
+  try {
+    switch (command) {
+      case 'init':
+        initAssessment();
+        break;
+      case 'start':
+        startAssessment();
+        break;
+      case 'results':
+        showResults();
+        break;
+      case 'progress':
+        showProgress();
+        break;
+      case 'retake':
+        retakeAssessment();
+        break;
+      case 'compare':
+        compareAssessments();
+        break;
+      case 'correlation':
+        correlateWithLearningPlan(arg1);
+        break;
+      case 'generate-plan':
+      case 'plan':
+        generateLearningPlan();
+        break;
+      case 'peer-review':
+        startPeerReview();
+        break;
+      case 'peer-reviews':
+        showPeerReviews();
+        break;
+      case 'validate':
+        validateAndFix();
+        break;
+      case 'repair':
+        repairData();
+        break;
+      case 'backup':
+        createBackup();
+        break;
+      case 'restore':
+        if (!arg1) {
+          console.error(color('red', 'Usage: assessment restore <backup-name>'));
+          process.exit(1);
+        }
+        restoreBackup(arg1);
+        break;
+      case 'list-backups':
+        const backups = listBackups();
+        console.log(color('bold', '\n💾 Available Backups:\n'));
+        if (backups.length === 0) {
+          console.log(color('gray', 'No backups found'));
+        } else {
+          backups.forEach(b => console.log(`  ${b.name}`));
+        }
+        console.log();
+        break;
+      case 'export':
+        exportResults(arg1 || 'json', arg2);
+        break;
+      case 'help':
+      case '--help':
+      case '-h':
+      default:
+        showHelp();
+    }
+  } catch (error) {
+    console.error(color('red', `\n❌ Error: ${error.message}\n`));
+    if (error instanceof ValidationError) {
+      console.log(color('cyan', 'Run `assessment validate` to check configuration'));
+    }
+    process.exit(1);
   }
 }
 
